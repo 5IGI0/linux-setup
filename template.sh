@@ -4,7 +4,7 @@ apt update -y && apt upgrade -y
 
 # sway + every packages i need for my config to work
 # lightdm              : light display manager (prompt for login/pass)
-apt install -y sway xwayland network-manager \
+apt install -y sway xwayland network-manager dnscrypt-proxy \
                pulseaudio-utils xclip maim lightdm pipewire pipewire-pulse wireplumber \
                xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-wlr \
                xfce4-terminal alsa-utils rofi brightnessctl grim tumbler-plugins-extra
