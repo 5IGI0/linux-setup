@@ -1,0 +1,2 @@
+# permission overrides used by compile.py: <path> <octal mode>
+# by default, the mode comes from git (755 if executable, else 644)

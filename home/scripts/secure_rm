@@ -1,0 +1,132 @@
+#!/bin/sh
+# secure_rm: delete files so they can't be recovered, even with the LUKS key.
+#
+#   - tmpfs                    -> plain rm (RAM only, nothing on disk)
+#   - disk supports TRIM       -> rm + fstrim (SSD erases freed blocks)
+#   - no TRIM, spinning disk   -> shred (overwrite) then rm
+#   - no TRIM, SSD             -> shred, with a warning (wear leveling
+#                                 means overwriting is NOT reliable)
+#
+# TRIM must be allowed through every layer (LUKS needs the `discard`
+# option in /etc/crypttab), otherwise it is detected as unsupported.
+# Note: Debian's fstrim.timer also trims all free space once a week,
+# so plain `rm`'d data gets erased within a week anyway.
+#
+# usage: secure_rm [-n] [-r] <file>...
+#   -n  dry run: only print what would be done
+#   -r  allow directories (recursive)
+
+set -u
+
+USAGE="usage: $0 [-n] [-r] <file>..."
+DRY=0
+RECURSIVE=0
+while getopts "nr" opt; do
+    case "$opt" in
+        n) DRY=1 ;;
+        r) RECURSIVE=1 ;;
+        *) echo "$USAGE" >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+
+if [ $# -eq 0 ]; then
+    echo "$USAGE" >&2
+    exit 1
+fi
+
+run() {
+    if [ "$DRY" -eq 1 ]; then
+        echo "[dry-run] $*"
+    else
+        "$@"
+    fi
+}
+
+as_root() {
+    if [ "$(id -u)" -eq 0 ]; then run "$@"; else run sudo "$@"; fi
+}
+
+# prints "tmpfs", "trim", "hdd" or "ssd" for the filesystem holding $1
+storage_kind() {
+    fstype=$(findmnt -no FSTYPE -T "$1")
+    case "$fstype" in
+        tmpfs|ramfs) echo tmpfs; return ;;
+    esac
+
+    src=$(findmnt -no SOURCE -T "$1")
+    # strip btrfs subvolume suffix, e.g. /dev/sda1[/@home]
+    src=${src%%\[*}
+
+    # DISC-MAX of the device as the filesystem sees it (dm-crypt reports
+    # 0 here unless discards are allowed through it)
+    disc_max=$(lsblk -dno DISC-MAX "$src" 2>/dev/null | tr -d ' ')
+    if [ -n "$disc_max" ] && [ "$disc_max" != "0B" ]; then
+        echo trim; return
+    fi
+
+    # no TRIM: is any underlying physical disk rotational?
+    rota=$(lsblk -sno ROTA "$src" 2>/dev/null | tr -d ' ' | sort -u | tail -1)
+    if [ "$rota" = "1" ]; then echo hdd; else echo ssd; fi
+}
+
+status=0
+TRIM_MOUNTS=""
+
+add_trim_mount() {
+    case " $TRIM_MOUNTS " in
+        *" $1 "*) ;;
+        *) TRIM_MOUNTS="$TRIM_MOUNTS $1" ;;
+    esac
+}
+
+for target in "$@"; do
+    if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        echo "secure_rm: $target: no such file" >&2
+        status=1; continue
+    fi
+    if [ -d "$target" ] && [ "$RECURSIVE" -eq 0 ]; then
+        echo "secure_rm: $target: is a directory (use -r)" >&2
+        status=1; continue
+    fi
+
+    kind=$(storage_kind "$target")
+    echo "$target: $kind"
+
+    case "$kind" in
+        tmpfs)
+            run rm -rf -- "$target"
+            ;;
+        trim)
+            run rm -rf -- "$target"
+            add_trim_mount "$(findmnt -no TARGET -T "$(dirname -- "$target")")"
+            ;;
+        hdd|ssd)
+            if [ "$kind" = ssd ]; then
+                echo "secure_rm: WARNING: $target is on an SSD without TRIM," \
+                     "overwriting is not guaranteed to erase the data" >&2
+            fi
+            # shred every regular file (symlinks are just removed)
+            if [ -d "$target" ]; then
+                if [ "$DRY" -eq 1 ]; then
+                    find "$target" -type f -exec echo "[dry-run] shred -z -u --" {} \;
+                else
+                    find "$target" -type f -exec shred -z -u -- {} +
+                fi
+                run rm -rf -- "$target"
+            elif [ -L "$target" ]; then
+                run rm -f -- "$target"
+            else
+                run shred -z -u -- "$target"
+            fi
+            ;;
+    esac
+done
+
+# one fstrim per filesystem, after all deletions
+for mnt in $TRIM_MOUNTS; do
+    echo "trimming $mnt"
+    as_root fstrim -v "$mnt" || status=1
+done
+
+exit $status

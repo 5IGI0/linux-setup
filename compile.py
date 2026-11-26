@@ -1,5 +1,27 @@
 import os
 import base64
+import subprocess
+
+# permissions: git keeps only the exec bit (755/644); permissions.txt can override
+# with lines like "home/.ssh/config 600"
+GIT_MODES = {}
+for line in subprocess.check_output(["git", "ls-files", "-s"], text=True).splitlines():
+    meta, path = line.split("\t", 1)
+    GIT_MODES[path] = "755" if meta.split()[0] == "100755" else "644"
+if os.path.exists("permissions.txt"):
+    with open("permissions.txt") as fp:
+        for line in fp:
+            line = line.split("#", 1)[0].strip()
+            if line:
+                path, mode = line.rsplit(None, 1)
+                GIT_MODES[path] = mode
+
+def file_mode(path):
+    path = os.path.normpath(path)
+    if path in GIT_MODES:
+        return GIT_MODES[path]
+    # not tracked yet: fall back to the exec bit on disk
+    return "755" if os.access(path, os.X_OK) else "644"
 
 def embed_files(src, dst, owner, fp):
     for root, dirs, files in os.walk(src):
@@ -12,7 +34,7 @@ def embed_files(src, dst, owner, fp):
             with open(root+"/"+file, "rb") as embed_fp:
                 install_fp.write(f'base64 -d > {script_path} <<EOF\n'+(base64.b64encode(embed_fp.read()).decode())+"\nEOF\n")
             install_fp.write('chown '+owner+' '+script_path+"\n")
-            install_fp.write('chmod 644 '+script_path+"\n")
+            install_fp.write(f'chmod {file_mode(root+"/"+file)} '+script_path+"\n")
 
 with open("install.sh", "w") as install_fp:
     with open("template.sh") as fp:

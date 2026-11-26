@@ -6,11 +6,11 @@ that you just need to run to setup everything.
 
 ==== TODO for better setup ====
 [X] Switch to Wayland
-[ ] KeepassXC (flatpak vs appimage?)
-[ ] VSCodium (flatpak vs deb?)
+[X] KeepassXC (deb, packaged in trixie)
+[X] VSCodium (deb, official repo)
 [X] Firefox (flatpak)
   [X] List every addons i need
   [ ] auto-install
-[ ] Sandbox Exploit-Prone Programs (mpv, ...)
-[ ] Automated Cache-Cleaning
+[X] Sandbox Exploit-Prone Programs (mpv, feh via firejail)
+[X] Automated Cache-Cleaning (~/.cache in tmpfs + 6h cleanup)
 [ ] Automated Backups
