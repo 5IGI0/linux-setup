@@ -2,6 +2,9 @@
 
 apt update -y && apt upgrade -y
 
+# popularity-contest sends the installed packages list to Debian
+apt purge -y popularity-contest
+
 # sway + every packages i need for my config to work
 # lightdm              : light display manager (prompt for login/pass)
 apt install -y sway xwayland network-manager dnscrypt-proxy \
