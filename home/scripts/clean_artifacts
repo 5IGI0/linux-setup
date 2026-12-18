@@ -1,0 +1,149 @@
+#!/bin/sh
+# clean_artifacts: delete build artifacts and caches that can be regenerated
+# (rust/maven target/, node_modules, __pycache__, *.pyc, *.o, cmake build
+# dirs, python tool caches, gradle/zig/elixir/haskell/dart build dirs...).
+#
+# Ambiguous names (target, build, node_modules...) are only deleted when the
+# project file that generates them sits next to them (Cargo.toml, pom.xml,
+# package.json, CMakeCache.txt...), so an unrelated "build" folder is kept.
+# Hidden directories (.git, .config, .local, .vscode-oss...) are not scanned,
+# except the hidden caches listed below. Stays on one filesystem.
+#
+# Lists everything with its size and asks before deleting.
+#
+# usage: clean_artifacts [-n] [-y] [-g] [dir...]   (default dir: $HOME)
+#   -n  dry run: only list what would be deleted
+#   -y  don't ask for confirmation
+#   -g  also clear global package caches (~/.cargo/registry, ~/.npm,
+#       ~/.gradle/caches, ~/.m2/repository, ~/go/pkg/mod)
+
+set -u
+
+USAGE="usage: $0 [-n] [-y] [-g] [dir...]"
+DRY=0
+YES=0
+GLOBAL=0
+while getopts "nyg" opt; do
+    case "$opt" in
+        n) DRY=1 ;;
+        y) YES=1 ;;
+        g) GLOBAL=1 ;;
+        *) echo "$USAGE" >&2; exit 1 ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ $# -eq 0 ] && set -- "$HOME"
+
+# run by find on each candidate directory ($1): succeeds if it really is
+# an artifact of a known build system
+IS_ARTIFACT='
+d=$1; p=${d%/*}; n=${d##*/}
+case "$n" in
+    target)
+        [ -f "$p/Cargo.toml" ] || [ -f "$p/pom.xml" ] || [ -f "$d/CACHEDIR.TAG" ] ;;
+    node_modules|.next|.nuxt|.svelte-kit|.parcel-cache|.turbo|.angular)
+        [ -f "$p/package.json" ] ;;
+    build)
+        [ -f "$d/CMakeCache.txt" ] || [ -f "$d/build.ninja" ] ||
+        [ -f "$p/build.gradle" ] || [ -f "$p/build.gradle.kts" ] ||
+        [ -f "$p/setup.py" ] || [ -f "$p/pyproject.toml" ] ;;
+    .gradle)
+        [ -f "$p/build.gradle" ] || [ -f "$p/build.gradle.kts" ] ||
+        [ -f "$p/settings.gradle" ] || [ -f "$p/settings.gradle.kts" ] ;;
+    _build)
+        [ -f "$p/mix.exs" ] || [ -f "$p/dune-project" ] ;;
+    zig-cache|.zig-cache|zig-out)
+        [ -f "$p/build.zig" ] ;;
+    CMakeFiles)
+        [ -f "$p/CMakeCache.txt" ] ;;
+    cmake-build-*)
+        [ -f "$d/CMakeCache.txt" ] ;;
+    *)  true ;;
+esac'
+
+LIST=$(mktemp)
+trap 'rm -f "$LIST"' EXIT INT TERM
+
+for root in "$@"; do
+    if [ ! -d "$root" ]; then
+        echo "clean_artifacts: $root: not a directory" >&2
+        continue
+    fi
+    # artifact dir -> print, don't descend; other hidden dir -> skip;
+    # artifact file -> print
+    find "$root" -xdev -mindepth 1 \
+        \( -type d \( \
+            -name target -o -name node_modules -o -name build -o -name _build \
+            -o -name __pycache__ -o -name '*.egg-info' -o -name .pytest_cache \
+            -o -name .mypy_cache -o -name .ruff_cache -o -name .tox -o -name .nox \
+            -o -name .hypothesis -o -name .ipynb_checkpoints \
+            -o -name CMakeFiles -o -name 'cmake-build-*' \
+            -o -name .gradle -o -name zig-cache -o -name .zig-cache -o -name zig-out \
+            -o -name .stack-work -o -name dist-newstyle -o -name .dart_tool \
+            -o -name .next -o -name .nuxt -o -name .svelte-kit \
+            -o -name .parcel-cache -o -name .turbo -o -name .angular \
+          \) -exec sh -c "$IS_ARTIFACT" sh {} \; -prune -print \) \
+        -o \( -type d -name '.*' -prune \) \
+        -o \( -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '*.o' \) -print \) \
+        >> "$LIST"
+done
+
+if [ "$GLOBAL" -eq 1 ]; then
+    for cache in "$HOME/.cargo/registry/cache" "$HOME/.cargo/registry/src" \
+                 "$HOME/.cargo/git/checkouts" "$HOME/.cargo/git/db" \
+                 "$HOME/.npm/_cacache" "$HOME/.gradle/caches" \
+                 "$HOME/.m2/repository" "$HOME/go/pkg/mod"; do
+        [ -e "$cache" ] && echo "$cache" >> "$LIST"
+    done
+fi
+
+if [ ! -s "$LIST" ]; then
+    echo "nothing to clean"
+    exit 0
+fi
+
+# list directories with their size; loose *.pyc/*.o files are summed up
+total=0
+files_kb=0
+files_count=0
+while IFS= read -r path; do
+    kb=$(du -sk -- "$path" 2>/dev/null | cut -f1)
+    kb=${kb:-0}
+    total=$((total + kb))
+    if [ -d "$path" ]; then
+        printf '%8s  %s\n' "$(numfmt --to=iec --from-unit=1024 "$kb")" "$path"
+    else
+        files_kb=$((files_kb + kb))
+        files_count=$((files_count + 1))
+    fi
+done < "$LIST"
+if [ "$files_count" -gt 0 ]; then
+    printf '%8s  %s\n' "$(numfmt --to=iec --from-unit=1024 "$files_kb")" \
+        "($files_count loose *.pyc / *.pyo / *.o files)"
+fi
+echo "total: $(numfmt --to=iec --from-unit=1024 "$total")"
+
+if [ "$DRY" -eq 1 ]; then
+    exit 0
+fi
+
+if [ "$YES" -eq 0 ]; then
+    printf 'delete all of this? [y/N] '
+    read -r answer
+    case "$answer" in
+        y|Y|yes) ;;
+        *) echo "aborted"; exit 1 ;;
+    esac
+fi
+
+status=0
+while IFS= read -r path; do
+    # go module cache is read-only
+    case "$path" in
+        "$HOME/go/pkg/mod") chmod -R u+w -- "$path" 2>/dev/null ;;
+    esac
+    rm -rf -- "$path" || status=1
+done < "$LIST"
+
+echo "done"
+exit $status
