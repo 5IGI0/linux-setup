@@ -1,7 +1,8 @@
 #!/bin/sh
 # clean_artifacts: delete build artifacts and caches that can be regenerated
 # (rust/maven target/, node_modules, __pycache__, *.pyc, *.o, cmake build
-# dirs, python tool caches, gradle/zig/elixir/haskell/dart build dirs...).
+# dirs, python tool caches, gradle/zig/elixir/haskell/dart build dirs...)
+# and podman's unused data (stopped containers, unused images, build cache).
 #
 # Ambiguous names (target, build, node_modules...) are only deleted when the
 # project file that generates them sits next to them (Cargo.toml, pom.xml,
@@ -11,23 +12,29 @@
 #
 # Lists everything with its size and asks before deleting.
 #
-# usage: clean_artifacts [-n] [-y] [-g] [dir...]   (default dir: $HOME)
+# usage: clean_artifacts [-n] [-y] [-g] [-p] [-v] [dir...]   (default dir: $HOME)
 #   -n  dry run: only list what would be deleted
 #   -y  don't ask for confirmation
 #   -g  also clear global package caches (~/.cargo/registry, ~/.npm,
 #       ~/.gradle/caches, ~/.m2/repository, ~/go/pkg/mod)
+#   -p  don't touch podman
+#   -v  also delete unused podman volumes (they may hold data, e.g. databases)
 
 set -u
 
-USAGE="usage: $0 [-n] [-y] [-g] [dir...]"
+USAGE="usage: $0 [-n] [-y] [-g] [-p] [-v] [dir...]"
 DRY=0
 YES=0
 GLOBAL=0
-while getopts "nyg" opt; do
+PODMAN=1
+VOLUMES=0
+while getopts "nygpv" opt; do
     case "$opt" in
         n) DRY=1 ;;
         y) YES=1 ;;
         g) GLOBAL=1 ;;
+        p) PODMAN=0 ;;
+        v) VOLUMES=1 ;;
         *) echo "$USAGE" >&2; exit 1 ;;
     esac
 done
@@ -97,7 +104,24 @@ if [ "$GLOBAL" -eq 1 ]; then
     done
 fi
 
-if [ ! -s "$LIST" ]; then
+# podman (rootless, current user): `system prune -a` removes stopped
+# containers, unused networks, every image not used by a container and the
+# build cache; volumes only with -v
+command -v podman >/dev/null 2>&1 || PODMAN=0
+if [ "$PODMAN" -eq 1 ]; then
+    if [ "$VOLUMES" -eq 1 ]; then
+        types='Images|Containers|Local Volumes'
+    else
+        types='Images|Containers'
+    fi
+    podman_df=$(podman system df 2>/dev/null | grep -E "^($types) ")
+    # nothing reclaimable -> skip podman
+    if ! printf '%s\n' "$podman_df" | grep -qvE ' 0B \(0%\)$'; then
+        PODMAN=0
+    fi
+fi
+
+if [ ! -s "$LIST" ] && [ "$PODMAN" -eq 0 ]; then
     echo "nothing to clean"
     exit 0
 fi
@@ -121,7 +145,12 @@ if [ "$files_count" -gt 0 ]; then
     printf '%8s  %s\n' "$(numfmt --to=iec --from-unit=1024 "$files_kb")" \
         "($files_count loose *.pyc / *.pyo / *.o files)"
 fi
-echo "total: $(numfmt --to=iec --from-unit=1024 "$total")"
+[ -s "$LIST" ] && echo "total: $(numfmt --to=iec --from-unit=1024 "$total")"
+
+if [ "$PODMAN" -eq 1 ]; then
+    echo "podman (reclaimable):"
+    printf '%s\n' "$podman_df" | awk '{ print "    " $0 }'
+fi
 
 if [ "$DRY" -eq 1 ]; then
     exit 0
@@ -144,6 +173,14 @@ while IFS= read -r path; do
     esac
     rm -rf -- "$path" || status=1
 done < "$LIST"
+
+if [ "$PODMAN" -eq 1 ]; then
+    if [ "$VOLUMES" -eq 1 ]; then
+        podman system prune -a -f --volumes || status=1
+    else
+        podman system prune -a -f || status=1
+    fi
+fi
 
 echo "done"
 exit $status
